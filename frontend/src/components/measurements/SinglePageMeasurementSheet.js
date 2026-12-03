@@ -1229,17 +1229,33 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
 
                 const renderSurfaceSummaryLine = (list, surfaceLabel) => {
                   if (!list || list.length === 0) return null;
-                  const multi = list.length > 1;
+                  if (list.length === 1) {
+                    return (
+                      <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                        {surfaceLabel}: {renderMeasValueFragment(list[0])}
+                      </div>
+                    );
+                  }
                   return (
-                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                      {surfaceLabel}:{' '}
-                      {list.map((m, idx) => (
-                        <span key={m.id || `${surfaceLabel}-${idx}`}>
-                          {idx > 0 && <strong style={{ color: 'var(--primary)' }}> + </strong>}
-                          {multi && <span style={{ color: '#cbd5e1', fontWeight: 600 }}>({idx + 1}) </span>}
-                          {renderMeasValueFragment(m)}
-                        </span>
-                      ))}
+                    <div
+                      style={{
+                        fontSize: '0.78rem',
+                        color: '#94a3b8',
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: '0.35rem',
+                      }}
+                    >
+                      <span style={{ flexShrink: 0 }}>{surfaceLabel}:</span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.15rem' }}>
+                        {list.map((m, idx) => (
+                          <div key={m.id || `${surfaceLabel}-${idx}`}>
+                            {idx > 0 && <strong style={{ color: 'var(--primary)' }}>+ </strong>}
+                            <span style={{ color: '#cbd5e1', fontWeight: 600 }}>({idx + 1}) </span>
+                            {renderMeasValueFragment(m)}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   );
                 };
