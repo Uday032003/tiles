@@ -17,6 +17,7 @@ export const createRoomSchema = z.object({
     .optional()
     .or(z.literal('').transform(() => null)),
   initialMeasurement: z.any().optional(),
+  initialMeasurements: z.array(z.any()).optional(),
 });
 
 export const updateRoomSchema = z.object({

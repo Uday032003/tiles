@@ -17,20 +17,29 @@ export const roomService = {
   },
 
   async create(floorId, payload) {
-    const im = payload?.initialMeasurement;
-    const mockMeas = im
-      ? [
-          {
-            id: `offline-meas-${Date.now()}`,
-            name: im.name,
-            surfaceRole: im.surfaceRole,
-            workTypeCode: im.surfaceRole === 'WALL' ? 'WALL_TILES' : 'FLOOR_TILES',
-            widthRaw: String(im.widthRaw || ''),
-            lengthRaw: String(im.lengthRaw || ''),
-            netArea: Number(im.widthRaw || 0) * Number(im.lengthRaw || 0),
-          },
-        ]
-      : [];
+    const initialList =
+      Array.isArray(payload?.initialMeasurements) && payload.initialMeasurements.length > 0
+        ? payload.initialMeasurements
+        : payload?.initialMeasurement
+          ? [payload.initialMeasurement]
+          : [];
+    const mockMeas = initialList.map((im, idx) => {
+      const areaVal =
+        im.inputMethod === 'DIRECT_AREA'
+          ? Number(im.directArea || 0)
+          : Number(im.widthRaw || 0) * Number(im.lengthRaw || 0);
+      return {
+        id: `offline-meas-${Date.now()}-${idx}`,
+        name: im.name,
+        inputMethod: im.inputMethod || 'DIMENSIONS',
+        surfaceRole: im.surfaceRole,
+        workTypeCode: im.surfaceRole === 'WALL' ? 'WALL_TILES' : im.surfaceRole === 'OTHER' ? 'CUSTOM_WORK' : 'FLOOR_TILES',
+        widthRaw: im.widthRaw ? String(im.widthRaw) : '',
+        lengthRaw: im.lengthRaw ? String(im.lengthRaw) : '',
+        directArea: im.directArea != null ? Number(im.directArea) : null,
+        netArea: areaVal,
+      };
+    });
 
     return mutateWithOfflineQueue({
       method: 'POST',

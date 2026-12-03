@@ -37,9 +37,15 @@ export async function createRoom(floorId, user, data) {
   }
   await requireBuildingAccess(floor.building_id, user, 'can_edit_measurements');
   const room = await roomsRepo.createRoom(floorId, floor.building_id, user.id, data);
-  if (data.initialMeasurement) {
+  const initialList =
+    Array.isArray(data.initialMeasurements) && data.initialMeasurements.length > 0
+      ? data.initialMeasurements
+      : data.initialMeasurement
+        ? [data.initialMeasurement]
+        : [];
+  for (const im of initialList) {
     try {
-      await measService.createMeasurement(room.id, user, data.initialMeasurement);
+      await measService.createMeasurement(room.id, user, im);
     } catch (err) {
       console.error('Failed to create initial measurement for room:', err);
     }

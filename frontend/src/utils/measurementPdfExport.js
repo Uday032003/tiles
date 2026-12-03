@@ -37,6 +37,14 @@ export function formatMeasurementDimensionsForExport(m) {
       .join(', ');
   }
 
+  const isDirectArea =
+    m.inputMethod === 'DIRECT_AREA' ||
+    (!m.lengthRaw && !m.widthRaw && !m.lengthFt && !m.widthFt && !m.length && !m.width && Number(m.directArea || 0) > 0);
+  if (isDirectArea) {
+    const areaVal = Number(m.directArea || m.netArea || 0);
+    return areaVal > 0 ? `Area: ${areaVal} sq ft` : '-';
+  }
+
   const rawLen = m.lengthRaw ?? (m.lengthFt !== null && m.lengthFt !== undefined ? m.lengthFt : '') ?? m.length ?? '';
   const rawWid = m.widthRaw ?? (m.widthFt !== null && m.widthFt !== undefined ? m.widthFt : '') ?? m.width ?? '';
   const qty = Number(m.quantity || 1);
@@ -55,6 +63,54 @@ export function formatMeasurementDimensionsForExport(m) {
     return `${widStr} ft${qtyStr}`;
   }
   return '-';
+}
+
+function resolveFloorMeasurementsForExport(floor) {
+  return (floor.rooms || [])
+    .filter((r) => !r.name?.toLowerCase().includes('stair'))
+    .flatMap((r) => {
+      const rMeas = (r.measurements || []).filter(
+        (m) => !m.isStaircase && m.surfaceRole !== 'STAIRCASE' && m.workTypeCode !== 'GRANITE_STAIRCASE'
+      );
+
+      if (rMeas.length > 0) {
+        return rMeas.map((m) => {
+          const isDirect =
+            m.inputMethod === 'DIRECT_AREA' ||
+            (!m.lengthRaw && !m.widthRaw && !m.lengthFt && !m.widthFt && Number(m.directArea || 0) > 0);
+          if (isDirect) {
+            return { ...m, roomName: r.name };
+          }
+          const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
+          const resolvedLen = m.lengthRaw || (m.lengthFt != null ? m.lengthFt : '') || m.length || def?.length || '';
+          const resolvedWid = m.widthRaw || (m.widthFt != null ? m.widthFt : '') || m.width || def?.width || '';
+          return {
+            ...m,
+            roomName: r.name,
+            lengthRaw: resolvedLen,
+            widthRaw: resolvedWid,
+          };
+        });
+      }
+
+      const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
+      const w = r.widthRaw || r.width || def?.width || '';
+      const l = r.lengthRaw || r.length || def?.length || '';
+      const area = Number(r.totalMeasuredArea || (w && l ? Number(w) * Number(l) : 0));
+
+      return [
+        {
+          id: r.id,
+          roomName: r.name,
+          workTypeName: 'Floor Tiles',
+          surfaceRole: 'FLOOR',
+          outputUnit: 'SQ_FT',
+          lengthRaw: l ? String(l) : '',
+          widthRaw: w ? String(w) : '',
+          netArea: area,
+        },
+      ];
+    });
 }
 
 export function generateMeasurementPdf({ building, floors = [], totalArea = 0, staircase = null }) {
@@ -171,46 +227,7 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
     y += 28;
 
     // Collect measurements for this floor, resolving dimensions cleanly
-    const floorMeasurements = (floor.rooms || [])
-      .filter((r) => !r.name?.toLowerCase().includes('stair'))
-      .flatMap((r) => {
-        const rMeas = (r.measurements || []).filter(
-          (m) => !m.isStaircase && m.surfaceRole !== 'STAIRCASE' && m.workTypeCode !== 'GRANITE_STAIRCASE'
-        );
-
-        if (rMeas.length > 0) {
-          return rMeas.map((m) => {
-            const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
-            const resolvedLen = m.lengthRaw || (m.lengthFt != null ? m.lengthFt : '') || m.length || def?.length || '';
-            const resolvedWid = m.widthRaw || (m.widthFt != null ? m.widthFt : '') || m.width || def?.width || '';
-            return {
-              ...m,
-              roomName: r.name,
-              lengthRaw: resolvedLen,
-              widthRaw: resolvedWid,
-            };
-          });
-        }
-
-        // Fallback for room created with default dimensions
-        const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
-        const w = r.widthRaw || r.width || def?.width || '';
-        const l = r.lengthRaw || r.length || def?.length || '';
-        const area = Number(r.totalMeasuredArea || (w && l ? Number(w) * Number(l) : 0));
-
-        return [
-          {
-            id: r.id,
-            roomName: r.name,
-            workTypeName: 'Floor Tiles',
-            surfaceRole: 'FLOOR',
-            outputUnit: 'SQ_FT',
-            lengthRaw: l ? String(l) : '',
-            widthRaw: w ? String(w) : '',
-            netArea: area,
-          },
-        ];
-      });
+    const floorMeasurements = resolveFloorMeasurementsForExport(floor);
 
     if (floorMeasurements.length === 0) {
       doc.setTextColor(148, 163, 184);
@@ -353,38 +370,7 @@ export async function shareMeasurementsOnWhatsApp({ building, floors = [], total
 
   floors.forEach((floor) => {
     text += `\n*${(floor.name || 'Floor').toUpperCase()}*\n`;
-    const measurements = (floor.rooms || [])
-      .filter((r) => !r.name?.toLowerCase().includes('stair'))
-      .flatMap((r) => {
-        const rMeas = (r.measurements || []).filter(
-          (m) => !m.isStaircase && m.surfaceRole !== 'STAIRCASE' && m.workTypeCode !== 'GRANITE_STAIRCASE'
-        );
-        if (rMeas.length > 0) {
-          return rMeas.map((m) => {
-            const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
-            return {
-              ...m,
-              roomName: r.name,
-              lengthRaw: m.lengthRaw || (m.lengthFt != null ? m.lengthFt : '') || m.length || def?.length || '',
-              widthRaw: m.widthRaw || (m.widthFt != null ? m.widthFt : '') || m.width || def?.width || '',
-            };
-          });
-        }
-        const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
-        const w = r.widthRaw || r.width || def?.width || '';
-        const l = r.lengthRaw || r.length || def?.length || '';
-        const area = Number(r.totalMeasuredArea || (w && l ? Number(w) * Number(l) : 0));
-        return [
-          {
-            roomName: r.name,
-            workTypeName: 'Floor Tiles',
-            lengthRaw: l ? String(l) : '',
-            widthRaw: w ? String(w) : '',
-            netArea: area,
-            outputUnit: 'SQ_FT',
-          },
-        ];
-      });
+    const measurements = resolveFloorMeasurementsForExport(floor);
 
     if (measurements.length === 0) {
       text += `  (No measurements yet)\n`;

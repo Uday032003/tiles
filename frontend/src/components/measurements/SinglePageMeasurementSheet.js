@@ -5,7 +5,6 @@ import {
   Copy,
   Edit2,
   Plus,
-  Minus,
   RefreshCw,
   Share2,
   Sparkles,
@@ -19,12 +18,15 @@ import { roomService } from '../../services/roomService.js';
 import { measurementService } from '../../services/measurementService.js';
 import { staircaseService } from '../../services/staircaseService.js';
 import { useUI } from '../../context/UIContext.js';
-import { calculateMeasurementPreview } from '../../utils/measurementCalculator.js';
 import { formatArea } from '../../utils/formatters.js';
 import { shareMeasurementsOnWhatsApp } from '../../utils/measurementPdfExport.js';
 import Modal from '../common/Modal.js';
 import MeasurementFormModal from './MeasurementFormModal.js';
 import StaircaseFormModal from './StaircaseFormModal.js';
+import RoomDimensionRowsInput, {
+  calculateRowsTotalArea,
+  createDimensionRow,
+} from './RoomDimensionRowsInput.js';
 import ConfirmationDialog from '../common/ConfirmationDialog.js';
 import LoadingSkeleton from '../common/LoadingSkeleton.js';
 
@@ -119,27 +121,119 @@ function formatDimensionDisplay(val) {
   return str || '—';
 }
 
-function parseDimensionToNumber(val) {
-  if (val === undefined || val === null) return 0;
-  let str = String(val).trim().replace(/ft$/i, '').trim();
-  if (!str) return 0;
-
-  // Handle feet & inches formats like 10' 6", 10' 6, 10'
-  const match = str.match(/^(\d+(?:\.\d+)?)\s*'(?:\s*(\d+(?:\.\d+)?))?/);
-  if (match) {
-    const feet = parseFloat(match[1]) || 0;
-    const inches = parseFloat(match[2]) || 0;
-    return feet + inches / 12;
+function measurementsToRows(measList = [], fallbackWidth = '', fallbackLength = '') {
+  if (!measList || measList.length === 0) {
+    return [
+      createDimensionRow({
+        mode: 'DIMENSIONS',
+        width: fallbackWidth ? String(fallbackWidth) : '',
+        length: fallbackLength ? String(fallbackLength) : '',
+        area: '',
+      }),
+    ];
   }
-
-  const num = parseFloat(str);
-  return isNaN(num) ? 0 : num;
+  return measList.map((m) => {
+    const isDirectArea =
+      m.inputMethod === 'DIRECT_AREA' ||
+      (!m.widthRaw &&
+        !m.heightRaw &&
+        !m.widthFt &&
+        !m.heightFt &&
+        !m.lengthRaw &&
+        !m.lengthFt &&
+        Number(m.directArea || m.netArea || 0) > 0);
+    if (isDirectArea) {
+      return createDimensionRow({
+        key: m.id,
+        id: m.id,
+        mode: 'AREA',
+        area: String(m.directArea ?? m.netArea ?? ''),
+      });
+    }
+    return createDimensionRow({
+      key: m.id,
+      id: m.id,
+      mode: 'DIMENSIONS',
+      width: String(m.widthRaw || m.heightRaw || m.widthFt || m.heightFt || ''),
+      length: String(m.lengthRaw || m.lengthFt || ''),
+    });
+  });
 }
 
-function stepDimension(currentVal, delta) {
-  const num = parseDimensionToNumber(currentVal);
-  const next = Math.max(0, Math.round((num + delta) * 2) / 2);
-  return String(next);
+function buildMeasurementPayloadsFromRows({ rows, roomName, surfaceKey, customName, availableWorkTypes }) {
+  const wt = resolveWorkType(surfaceKey, availableWorkTypes);
+  const role = surfaceKey === 'WALL_TILES' ? 'WALL' : surfaceKey === 'CUSTOM' ? 'OTHER' : 'FLOOR';
+  const surfaceLabel =
+    surfaceKey === 'CUSTOM' && customName.trim()
+      ? customName.trim()
+      : surfaceKey === 'WALL_TILES'
+        ? 'Walls'
+        : surfaceKey === 'CUSTOM'
+          ? 'Custom Work'
+          : 'Floor';
+
+  const items = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.mode === 'AREA') {
+      const rawArea = String(row.area || '').trim();
+      if (!rawArea) continue;
+      const numArea = Number(rawArea);
+      if (!Number.isFinite(numArea) || numArea <= 0) {
+        return { error: `Please enter a valid positive area for Row ${i + 1}.`, items: [] };
+      }
+      items.push({ rowId: row.id || null, mode: 'AREA', directArea: numArea });
+    } else {
+      const w = String(row.width || '').trim();
+      const l = String(row.length || '').trim();
+      if (!w && !l) continue;
+      if (!w || !l) {
+        return { error: `Please enter both width and length for Row ${i + 1}.`, items: [] };
+      }
+      items.push({ rowId: row.id || null, mode: 'DIMENSIONS', widthRaw: w, lengthRaw: l });
+    }
+  }
+
+  return {
+    error: null,
+    items: items.map((entry, idx) => {
+      const suffix = items.length > 1 ? ` #${idx + 1}` : '';
+      const base = {
+        workTypeId: wt?.id,
+        name: `${roomName.trim()} ${surfaceLabel}${suffix}`,
+        outputUnit: wt?.defaultUnit || 'SQ_FT',
+        surfaceRole: role,
+        heightRaw: null,
+        quantity: 1,
+        segments: [],
+        deductions: [],
+      };
+      if (entry.mode === 'AREA') {
+        return {
+          rowId: entry.rowId,
+          payload: {
+            ...base,
+            inputMethod: 'DIRECT_AREA',
+            dimensionUnit: 'NA',
+            lengthRaw: null,
+            widthRaw: null,
+            directArea: entry.directArea,
+          },
+        };
+      }
+      return {
+        rowId: entry.rowId,
+        payload: {
+          ...base,
+          inputMethod: 'DIMENSIONS',
+          dimensionUnit: 'DECIMAL_FEET',
+          lengthRaw: entry.lengthRaw,
+          widthRaw: entry.widthRaw,
+          directArea: null,
+        },
+      };
+    }),
+  };
 }
 
 function getRoomDisplayData(room) {
@@ -218,7 +312,7 @@ function getRoomDisplayData(room) {
     totalArea = Math.round(Number(floorMeas?.netArea || wallMeas?.netArea || stairMeas?.netArea || 0));
   }
 
-  const hasFloor = Boolean(floorMeas) || (!wallMeas && !isStaircaseRoom && Boolean(fallbackWidth && fallbackLength));
+  const hasFloor = Boolean(floorMeas) || (!wallMeas && otherMeasList.length === 0 && !isStaircaseRoom && Boolean(fallbackWidth && fallbackLength));
   const hasWall = Boolean(wallMeas);
   const hasStair = isStaircaseRoom;
 
@@ -274,8 +368,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
   // Add Room Modal State
   const [customRoomFloorId, setCustomRoomFloorId] = useState(null);
   const [newRoomName, setNewRoomName] = useState('');
-  const [newRoomWidth, setNewRoomWidth] = useState('');
-  const [newRoomLength, setNewRoomLength] = useState('');
+  const [newRoomRows, setNewRoomRows] = useState(() => [createDimensionRow()]);
   const [newRoomSurface, setNewRoomSurface] = useState('FLOOR_TILES');
   const [newRoomCustomName, setNewRoomCustomName] = useState('');
   const [newRoomError, setNewRoomError] = useState('');
@@ -289,8 +382,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
   // Selected Room for Adjusting Dimensions Modal
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [editRoomName, setEditRoomName] = useState('');
-  const [editWidth, setEditWidth] = useState('');
-  const [editLength, setEditLength] = useState('');
+  const [editRows, setEditRows] = useState(() => [createDimensionRow()]);
   const [editSurface, setEditSurface] = useState('FLOOR_TILES');
   const [editCustomName, setEditCustomName] = useState('');
   const [editError, setEditError] = useState('');
@@ -375,14 +467,17 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
 
   // Invalidate queries helper (awaits refetches so loading indicators stay active until UI is updated)
   const invalidateAll = async () => {
-    queryClient.invalidateQueries({ queryKey: ['building', buildingId] });
     queryClient.invalidateQueries({ queryKey: ['building-summary', buildingId] });
     queryClient.invalidateQueries({ queryKey: ['building-staircases', buildingId] });
     queryClient.invalidateQueries({ queryKey: ['buildings'] });
     try {
-      await queryClient.refetchQueries({ queryKey: ['building-tree', buildingId] });
+      await Promise.all([
+        queryClient.refetchQueries({ queryKey: ['building-tree', buildingId] }),
+        queryClient.refetchQueries({ queryKey: ['building', buildingId] }),
+      ]);
     } catch {
       queryClient.invalidateQueries({ queryKey: ['building-tree', buildingId] });
+      queryClient.invalidateQueries({ queryKey: ['building', buildingId] });
     }
   };
 
@@ -546,8 +641,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
   const openAddRoomModal = (floorId) => {
     setCustomRoomFloorId(floorId);
     setNewRoomName('');
-    setNewRoomWidth('');
-    setNewRoomLength('');
+    setNewRoomRows([createDimensionRow()]);
     setNewRoomSurface('FLOOR_TILES');
     setNewRoomCustomName('');
     setNewRoomError('');
@@ -557,82 +651,67 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
     setNewRoomName(presetName);
     const def = STANDARD_ROOM_DEFAULTS[presetName.toLowerCase().trim()];
     if (def) {
-      setNewRoomWidth(String(def.width));
-      setNewRoomLength(String(def.length));
+      setNewRoomRows((prev) => {
+        const rest = prev.slice(1);
+        const first = prev[0] || createDimensionRow();
+        return [
+          {
+            ...first,
+            mode: 'DIMENSIONS',
+            width: String(def.width),
+            length: String(def.length),
+          },
+          ...rest,
+        ];
+      });
     }
   };
 
   const newRoomPreviewArea = useMemo(() => {
-    if (!newRoomLength || !newRoomWidth) return null;
-    const res = calculateMeasurementPreview({
-      inputMethod: 'DIMENSIONS',
-      dimensionUnit: 'DECIMAL_FEET',
-      outputUnit: 'SQ_FT',
-      lengthRaw: newRoomLength,
-      widthRaw: newRoomWidth,
-      quantity: 1,
-      segments: [],
-      deductions: [],
-    });
-    return res && !res.error && res.netArea ? Math.round(res.netArea) : null;
-  }, [newRoomLength, newRoomWidth]);
+    const area = calculateRowsTotalArea(newRoomRows);
+    return area > 0 ? area : null;
+  }, [newRoomRows]);
 
   const handleCreateRoomWithDimensions = async (e) => {
     e?.preventDefault();
     if (!customRoomFloorId || !newRoomName.trim()) return;
     setNewRoomError('');
-    setIsAddingRoom(true);
 
-    try {
-      let initialMeasurement = null;
-      if (newRoomWidth.trim() && newRoomLength.trim()) {
-        let availableWorkTypes = workTypes;
-        if (!availableWorkTypes || availableWorkTypes.length === 0) {
-          try {
-            availableWorkTypes = await measurementService.listWorkTypes();
-          } catch (wtErr) {
-            console.error('Failed to fetch work types:', wtErr);
-          }
-        }
-
-        const wt = resolveWorkType(newRoomSurface, availableWorkTypes);
-        const role = newRoomSurface === 'WALL_TILES' ? 'WALL' : newRoomSurface === 'CUSTOM' ? 'OTHER' : 'FLOOR';
-        const surfaceLabel =
-          newRoomSurface === 'CUSTOM' && newRoomCustomName.trim()
-            ? newRoomCustomName.trim()
-            : newRoomSurface === 'WALL_TILES'
-              ? 'Wall Tiles'
-              : newRoomSurface === 'CUSTOM'
-                ? 'Custom Work'
-                : 'Floor Tiles';
-
-        initialMeasurement = {
-          workTypeId: wt?.id,
-          name: `${newRoomName.trim()} ${surfaceLabel}`,
-          inputMethod: 'DIMENSIONS',
-          dimensionUnit: 'DECIMAL_FEET',
-          outputUnit: wt?.defaultUnit || 'SQ_FT',
-          surfaceRole: role,
-          lengthRaw: newRoomLength.trim(),
-          widthRaw: newRoomWidth.trim(),
-          heightRaw: null,
-          quantity: 1,
-          segments: [],
-          deductions: [],
-        };
+    let availableWorkTypes = workTypes;
+    if (!availableWorkTypes || availableWorkTypes.length === 0) {
+      try {
+        availableWorkTypes = await measurementService.listWorkTypes();
+      } catch (wtErr) {
+        console.error('Failed to fetch work types:', wtErr);
       }
+    }
 
+    const built = buildMeasurementPayloadsFromRows({
+      rows: newRoomRows,
+      roomName: newRoomName,
+      surfaceKey: newRoomSurface,
+      customName: newRoomCustomName,
+      availableWorkTypes,
+    });
+
+    if (built.error) {
+      setNewRoomError(built.error);
+      return;
+    }
+
+    setIsAddingRoom(true);
+    try {
+      const initialMeasurements = built.items.map((item) => item.payload);
       const createdRoom = await roomService.create(customRoomFloorId, {
         name: newRoomName.trim(),
-        initialMeasurement,
+        initialMeasurements: initialMeasurements.length > 0 ? initialMeasurements : undefined,
       });
 
       // Await cache refetch while isAddingRoom remains true, so the room appears immediately when the modal closes
       await invalidateAll();
       setCustomRoomFloorId(null);
       setNewRoomName('');
-      setNewRoomWidth('');
-      setNewRoomLength('');
+      setNewRoomRows([createDimensionRow()]);
       setNewRoomSurface('FLOOR_TILES');
       setNewRoomCustomName('');
       showToast(
@@ -648,44 +727,82 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
     }
   };
 
+  // Helper to filter measurements for a room by surface key
+  const getMeasurementsForSurface = (room, surfaceKey) => {
+    const { floorMeasList, wallMeasList, otherMeasList } = getRoomDisplayData(room);
+    if (surfaceKey === 'WALL_TILES') return wallMeasList;
+    if (surfaceKey === 'CUSTOM') return otherMeasList;
+    return floorMeasList;
+  };
+
   // When selectedRoom changes, initialize modal fields
   useEffect(() => {
     if (!selectedRoom) return;
-    const { widthRaw, lengthRaw, floorMeas } = getRoomDisplayData(selectedRoom);
+    const {
+      widthRaw,
+      lengthRaw,
+      floorMeasList,
+      wallMeasList,
+      otherMeasList,
+    } = getRoomDisplayData(selectedRoom);
     setEditRoomName(selectedRoom.name || '');
-    setEditWidth(widthRaw);
-    setEditLength(lengthRaw);
     setEditError('');
 
     let currentSurface = 'FLOOR_TILES';
-    if (floorMeas?.surfaceRole === 'WALL' || floorMeas?.workTypeCode === 'WALL_TILES') {
+    if (floorMeasList.length === 0 && wallMeasList.length > 0) {
       currentSurface = 'WALL_TILES';
-    } else if (floorMeas?.surfaceRole === 'OTHER' || floorMeas?.workTypeCode === 'CUSTOM_WORK') {
+    } else if (floorMeasList.length === 0 && wallMeasList.length === 0 && otherMeasList.length > 0) {
       currentSurface = 'CUSTOM';
     }
     setEditSurface(currentSurface);
+
+    const activeMeasList =
+      currentSurface === 'WALL_TILES'
+        ? wallMeasList
+        : currentSurface === 'CUSTOM'
+          ? otherMeasList
+          : floorMeasList;
+
+    setEditRows(
+      measurementsToRows(
+        activeMeasList,
+        currentSurface === 'FLOOR_TILES' ? widthRaw : '',
+        currentSurface === 'FLOOR_TILES' ? lengthRaw : ''
+      )
+    );
+
+    const firstCustom = otherMeasList[0];
     setEditCustomName(
-      floorMeas?.name ? floorMeas.name.replace(selectedRoom.name || '', '').trim() : ''
+      currentSurface === 'CUSTOM' && firstCustom?.name
+        ? firstCustom.name.replace(selectedRoom.name || '', '').trim()
+        : ''
     );
   }, [selectedRoom, workTypes]);
 
-  // When surface is toggled in edit room modal, switch to existing dimensions for that surface if available
+  // When surface is toggled in edit room modal, switch to existing rows for that surface if available
   const handleSelectEditSurface = (surfaceKey) => {
     setEditSurface(surfaceKey);
     if (!selectedRoom) return;
 
-    const measList = selectedRoom.measurements || [];
-    const targetMeas = measList.find((m) => {
-      if (surfaceKey === 'WALL_TILES') return m.surfaceRole === 'WALL' || m.workTypeCode === 'WALL_TILES';
-      if (surfaceKey === 'CUSTOM') return m.surfaceRole === 'OTHER' || m.workTypeCode === 'CUSTOM_WORK';
-      return m.surfaceRole === 'FLOOR' || m.workTypeCode === 'FLOOR_TILES';
-    });
+    const targetMeasList = getMeasurementsForSurface(selectedRoom, surfaceKey);
+    const { widthRaw, lengthRaw } = getRoomDisplayData(selectedRoom);
 
-    if (targetMeas) {
-      setEditWidth(String(targetMeas.widthRaw || targetMeas.widthFt || ''));
-      setEditLength(String(targetMeas.lengthRaw || targetMeas.lengthFt || ''));
+    if (targetMeasList.length > 0) {
+      setEditRows(measurementsToRows(targetMeasList));
       if (surfaceKey === 'CUSTOM') {
-        setEditCustomName(targetMeas.name ? targetMeas.name.replace(selectedRoom.name || '', '').trim() : '');
+        const firstCustom = targetMeasList[0];
+        setEditCustomName(firstCustom?.name ? firstCustom.name.replace(selectedRoom.name || '', '').trim() : '');
+      }
+    } else {
+      setEditRows(
+        measurementsToRows(
+          [],
+          surfaceKey === 'FLOOR_TILES' ? widthRaw : '',
+          surfaceKey === 'FLOOR_TILES' ? lengthRaw : ''
+        )
+      );
+      if (surfaceKey === 'CUSTOM') {
+        setEditCustomName('');
       }
     }
   };
@@ -696,19 +813,9 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
   }, [workTypes, editSurface]);
 
   // Live preview area for edit room modal
-  const editPreview = useMemo(() => {
-    if (!selectedEditWorkType || !editLength || !editWidth) return null;
-    return calculateMeasurementPreview({
-      inputMethod: 'DIMENSIONS',
-      dimensionUnit: 'DECIMAL_FEET',
-      outputUnit: selectedEditWorkType.defaultUnit || 'SQ_FT',
-      lengthRaw: editLength,
-      widthRaw: editWidth,
-      quantity: 1,
-      segments: [],
-      deductions: [],
-    });
-  }, [selectedEditWorkType, editLength, editWidth]);
+  const editPreviewArea = useMemo(() => {
+    return calculateRowsTotalArea(editRows);
+  }, [editRows]);
 
   // Handle Save Dimensions from the Room Modal
   const handleSaveRoomDimensions = async (e) => {
@@ -716,59 +823,67 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
     if (!selectedRoom) return;
     setEditError('');
 
-    if (!editLength.trim() || !editWidth.trim()) {
-      setEditError('Please enter both width and length.');
+    let availableWorkTypes = workTypes;
+    if (!availableWorkTypes || availableWorkTypes.length === 0) {
+      try {
+        availableWorkTypes = await measurementService.listWorkTypes();
+      } catch (wtErr) {
+        console.error('Failed to fetch work types:', wtErr);
+      }
+    }
+
+    const built = buildMeasurementPayloadsFromRows({
+      rows: editRows,
+      roomName: editRoomName.trim() || selectedRoom.name,
+      surfaceKey: editSurface,
+      customName: editCustomName,
+      availableWorkTypes,
+    });
+
+    if (built.error) {
+      setEditError(built.error);
+      return;
+    }
+    if (built.items.length === 0) {
+      setEditError('Please enter width & length or area for at least one row.');
       return;
     }
 
     setIsSavingRoom(true);
-    const { floorMeas } = getRoomDisplayData(selectedRoom);
-    const wt = selectedEditWorkType;
-    const role = editSurface === 'WALL_TILES' ? 'WALL' : editSurface === 'CUSTOM' ? 'OTHER' : 'FLOOR';
-    const surfaceLabel =
-      editSurface === 'CUSTOM' && editCustomName.trim()
-        ? editCustomName.trim()
-        : editSurface === 'WALL_TILES'
-          ? 'Wall Tiles'
-          : editSurface === 'CUSTOM'
-            ? 'Custom Work'
-            : 'Floor Tiles';
-
-    const payload = {
-      workTypeId: wt?.id,
-      name: `${editRoomName.trim() || selectedRoom.name} ${surfaceLabel}`,
-      inputMethod: 'DIMENSIONS',
-      dimensionUnit: 'DECIMAL_FEET',
-      outputUnit: wt?.defaultUnit || 'SQ_FT',
-      surfaceRole: role,
-      lengthRaw: editLength.trim(),
-      widthRaw: editWidth.trim(),
-      heightRaw: null,
-      quantity: 1,
-      segments: [],
-      deductions: [],
-    };
-
     try {
       // If room name changed, update room name
       if (editRoomName.trim() && editRoomName.trim() !== selectedRoom.name) {
         await roomService.update(selectedRoom.id, { name: editRoomName.trim() });
       }
 
-      const existingMeasForSurface = (selectedRoom.measurements || []).find((m) => {
-        if (editSurface === 'WALL_TILES') return m.surfaceRole === 'WALL' || m.workTypeCode === 'WALL_TILES';
-        if (editSurface === 'CUSTOM') return m.surfaceRole === 'OTHER' || m.workTypeCode === 'CUSTOM_WORK';
-        return m.surfaceRole === 'FLOOR' || m.workTypeCode === 'FLOOR_TILES';
-      });
+      const existingForSurface = getMeasurementsForSurface(selectedRoom, editSurface);
+      const keptIds = new Set(built.items.map((item) => item.rowId).filter(Boolean));
 
-      if (existingMeasForSurface?.id) {
-        await updateMeasurementMutation.mutateAsync({ id: existingMeasForSurface.id, payload });
-      } else {
-        await addMeasurementMutation.mutateAsync({ roomId: selectedRoom.id, payload });
+      for (const existing of existingForSurface) {
+        if (existing.id && !keptIds.has(existing.id)) {
+          await measurementService.remove(existing.id);
+        }
       }
 
+      let savedOffline = false;
+      for (const item of built.items) {
+        let res;
+        if (item.rowId) {
+          res = await measurementService.update(item.rowId, item.payload);
+        } else {
+          res = await measurementService.create(selectedRoom.id, item.payload);
+        }
+        if (res?.queuedOffline) savedOffline = true;
+      }
+
+      await invalidateAll();
       setSelectedRoom(null);
-      showToast(`Updated ${editRoomName.trim() || selectedRoom.name} dimensions.`, 'success');
+      showToast(
+        savedOffline
+          ? `Offline mode: Updated ${editRoomName.trim() || selectedRoom.name} locally.`
+          : `Updated ${editRoomName.trim() || selectedRoom.name} dimensions.`,
+        'success'
+      );
     } catch (err) {
       setEditError(err.message || 'Failed to save dimensions');
     } finally {
@@ -1069,15 +1184,49 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
               {activeFloorRooms.map((room) => {
                 const {
                   hasFloor,
-                  hasWall,
                   floorWidthFormatted,
                   floorLengthFormatted,
-                  wallWidthFormatted,
-                  wallLengthFormatted,
                   widthFormatted,
                   lengthFormatted,
+                  floorMeasList,
+                  wallMeasList,
+                  otherMeasList,
                   totalArea,
                 } = getRoomDisplayData(room);
+
+                const renderMeasRowLine = (m, label) => {
+                  const isDirect =
+                    m.inputMethod === 'DIRECT_AREA' ||
+                    (!m.widthRaw &&
+                      !m.heightRaw &&
+                      !m.widthFt &&
+                      !m.heightFt &&
+                      !m.lengthRaw &&
+                      !m.lengthFt &&
+                      Number(m.directArea || m.netArea || 0) > 0);
+                  if (isDirect) {
+                    return (
+                      <>
+                        {label}: Area:{' '}
+                        <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>
+                          {Math.round(Number(m.directArea || m.netArea || 0))} sq ft
+                        </strong>
+                      </>
+                    );
+                  }
+                  return (
+                    <>
+                      {label}: Width:{' '}
+                      <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>
+                        {formatDimensionDisplay(m.widthRaw || m.heightRaw || m.widthFt || m.heightFt)}
+                      </strong>{' '}
+                      • Length:{' '}
+                      <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>
+                        {formatDimensionDisplay(m.lengthRaw || m.lengthFt)}
+                      </strong>
+                    </>
+                  );
+                };
 
                 return (
                   <div
@@ -1105,21 +1254,36 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                       </span>
                     </div>
 
-                    {hasFloor && (
+                    {floorMeasList.length > 0 ? (
+                      floorMeasList.map((m, idx) => (
+                        <div key={m.id || `fl-${idx}`} style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                          {renderMeasRowLine(m, floorMeasList.length > 1 ? `Floor (${idx + 1})` : 'Floor')}
+                        </div>
+                      ))
+                    ) : hasFloor ? (
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
                         Floor: Width: <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{floorWidthFormatted || widthFormatted}</strong> • Length:{' '}
                         <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{floorLengthFormatted || lengthFormatted}</strong>
                       </div>
-                    )}
+                    ) : null}
 
-                    {hasWall && (
-                      <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                        Wall: Width: <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{wallWidthFormatted}</strong> • Length:{' '}
-                        <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{wallLengthFormatted}</strong>
+                    {wallMeasList.map((m, idx) => (
+                      <div key={m.id || `wl-${idx}`} style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                        {renderMeasRowLine(m, wallMeasList.length > 1 ? `Wall (${idx + 1})` : 'Wall')}
                       </div>
-                    )}
+                    ))}
 
-                    {!hasFloor && !hasWall && (
+                    {otherMeasList.map((m, idx) => {
+                      const customLabel =
+                        (m.name ? m.name.replace(room.name || '', '').replace(/\s*#\d+$/, '').trim() : '') || 'Custom';
+                      return (
+                        <div key={m.id || `ot-${idx}`} style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                          {renderMeasRowLine(m, otherMeasList.length > 1 ? `${customLabel} (${idx + 1})` : customLabel)}
+                        </div>
+                      );
+                    })}
+
+                    {floorMeasList.length === 0 && !hasFloor && wallMeasList.length === 0 && otherMeasList.length === 0 && (
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
                         Floor: Width: <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{widthFormatted}</strong> • Length:{' '}
                         <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{lengthFormatted}</strong>
@@ -1162,227 +1326,18 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
               />
             </div>
 
-            {/* Width and Length in ONE LINE with High-End Stepper UI */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: '0.65rem',
-                marginBottom: '0.85rem',
-              }}
-            >
-              {/* Width Stepper Card */}
-              <div
-                style={{
-                  background: 'rgba(15, 23, 42, 0.75)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '0.55rem 0.6rem',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.45rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Width
-                  </span>
-                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                    ±0.5 ft
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <button
-                    type="button"
-                    onClick={() => setEditWidth((prev) => stepDimension(prev, -0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'rgba(51, 65, 85, 0.75)',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Decrease width by 0.5 ft"
-                  >
-                    <Minus size={14} />
-                  </button>
+            {/* Multiple Rows with Infinite Scroll between Width & Length and Area */}
+            <RoomDimensionRowsInput rows={editRows} onChange={setEditRows} />
 
-                  <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={editWidth}
-                      onChange={(e) => setEditWidth(e.target.value)}
-                      placeholder="0"
-                      style={{
-                        width: '100%',
-                        height: 34,
-                        background: 'rgba(15, 23, 42, 0.95)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: 'var(--radius-sm)',
-                        textAlign: 'center',
-                        color: '#ffffff',
-                        fontWeight: 700,
-                        fontSize: '0.92rem',
-                        padding: '0 1.2rem 0 0.4rem',
-                      }}
-                    />
-                    <span
-                      style={{
-                        position: 'absolute',
-                        right: '0.35rem',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        fontSize: '0.68rem',
-                        color: 'var(--text-muted)',
-                        pointerEvents: 'none',
-                      }}
-                    >
-                      ft
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setEditWidth((prev) => stepDimension(prev, 0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--primary)',
-                      border: '1px solid var(--primary)',
-                      color: '#042f2e',
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Increase width by 0.5 ft"
-                  >
-                    <Plus size={14} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Length Stepper Card */}
-              <div
-                style={{
-                  background: 'rgba(15, 23, 42, 0.75)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '0.55rem 0.6rem',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.45rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Length
-                  </span>
-                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                    ±0.5 ft
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <button
-                    type="button"
-                    onClick={() => setEditLength((prev) => stepDimension(prev, -0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'rgba(51, 65, 85, 0.75)',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Decrease length by 0.5 ft"
-                  >
-                    <Minus size={14} />
-                  </button>
-
-                  <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={editLength}
-                      onChange={(e) => setEditLength(e.target.value)}
-                      placeholder="0"
-                      style={{
-                        width: '100%',
-                        height: 34,
-                        background: 'rgba(15, 23, 42, 0.95)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: 'var(--radius-sm)',
-                        textAlign: 'center',
-                        color: '#ffffff',
-                        fontWeight: 700,
-                        fontSize: '0.92rem',
-                        padding: '0 1.2rem 0 0.4rem',
-                      }}
-                    />
-                    <span
-                      style={{
-                        position: 'absolute',
-                        right: '0.35rem',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        fontSize: '0.68rem',
-                        color: 'var(--text-muted)',
-                        pointerEvents: 'none',
-                      }}
-                    >
-                      ft
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setEditLength((prev) => stepDimension(prev, 0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--primary)',
-                      border: '1px solid var(--primary)',
-                      color: '#042f2e',
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Increase length by 0.5 ft"
-                  >
-                    <Plus size={14} />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Surface or Work Type Selection (strictly Floor Tiles, Wall Tiles, Custom) */}
+            {/* Surface or Work Type Selection (Floor, Walls, Custom) */}
             <div className="form-group" style={{ marginBottom: '0.85rem' }}>
               <label className="form-label" style={{ fontSize: '0.78rem', marginBottom: '0.4rem' }}>
                 Surface or Work Type
               </label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
                 {[
-                  { key: 'FLOOR_TILES', label: 'Floor Tiles' },
-                  { key: 'WALL_TILES', label: 'Wall Tiles' },
+                  { key: 'FLOOR_TILES', label: 'Floor' },
+                  { key: 'WALL_TILES', label: 'Walls' },
                   { key: 'CUSTOM', label: 'Custom' },
                 ].map((st) => {
                   const isSelected = editSurface === st.key;
@@ -1428,7 +1383,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
             )}
 
             {/* Live Calculated Area Preview Banner */}
-            {editPreview && editPreview.netArea > 0 && (
+            {editPreviewArea > 0 && (
               <div
                 style={{
                   background: 'rgba(20, 184, 166, 0.12)',
@@ -1443,7 +1398,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
               >
                 <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Calculated Area:</span>
                 <span style={{ fontSize: '0.94rem', fontWeight: 700, color: 'var(--primary)', fontFamily: 'monospace' }}>
-                  {Math.round(editPreview.netArea)} sq ft
+                  {editPreviewArea} sq ft
                 </span>
               </div>
             )}
@@ -1471,7 +1426,14 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                 <button
                   type="submit"
                   className="btn btn-primary btn-sm"
-                  disabled={isSavingRoom || !editLength.trim() || !editWidth.trim()}
+                  disabled={
+                    isSavingRoom ||
+                    !editRows.some((r) =>
+                      r.mode === 'AREA'
+                        ? String(r.area || '').trim()
+                        : String(r.width || '').trim() || String(r.length || '').trim()
+                    )
+                  }
                 >
                   {isSavingRoom ? 'Saving...' : 'Save Dimensions'}
                 </button>
@@ -1619,227 +1581,18 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
               </div>
             </div>
 
-            {/* Width and Length in ONE LINE with High-End Stepper UI */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: '0.65rem',
-                marginBottom: '0.85rem',
-              }}
-            >
-              {/* Width Stepper Card */}
-              <div
-                style={{
-                  background: 'rgba(15, 23, 42, 0.75)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '0.55rem 0.6rem',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.45rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Width
-                  </span>
-                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                    ±0.5 ft
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <button
-                    type="button"
-                    onClick={() => setNewRoomWidth((prev) => stepDimension(prev, -0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'rgba(51, 65, 85, 0.75)',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Decrease width by 0.5 ft"
-                  >
-                    <Minus size={14} />
-                  </button>
+            {/* Multiple Rows with Infinite Scroll between Width & Length and Area */}
+            <RoomDimensionRowsInput rows={newRoomRows} onChange={setNewRoomRows} />
 
-                  <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={newRoomWidth}
-                      onChange={(e) => setNewRoomWidth(e.target.value)}
-                      placeholder="0"
-                      style={{
-                        width: '100%',
-                        height: 34,
-                        background: 'rgba(15, 23, 42, 0.95)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: 'var(--radius-sm)',
-                        textAlign: 'center',
-                        color: '#ffffff',
-                        fontWeight: 700,
-                        fontSize: '0.92rem',
-                        padding: '0 1.2rem 0 0.4rem',
-                      }}
-                    />
-                    <span
-                      style={{
-                        position: 'absolute',
-                        right: '0.35rem',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        fontSize: '0.68rem',
-                        color: 'var(--text-muted)',
-                        pointerEvents: 'none',
-                      }}
-                    >
-                      ft
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setNewRoomWidth((prev) => stepDimension(prev, 0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--primary)',
-                      border: '1px solid var(--primary)',
-                      color: '#042f2e',
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Increase width by 0.5 ft"
-                  >
-                    <Plus size={14} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Length Stepper Card */}
-              <div
-                style={{
-                  background: 'rgba(15, 23, 42, 0.75)',
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 'var(--radius-md)',
-                  padding: '0.55rem 0.6rem',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '0.45rem',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                    Length
-                  </span>
-                  <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                    ±0.5 ft
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                  <button
-                    type="button"
-                    onClick={() => setNewRoomLength((prev) => stepDimension(prev, -0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'rgba(51, 65, 85, 0.75)',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      color: '#ffffff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Decrease length by 0.5 ft"
-                  >
-                    <Minus size={14} />
-                  </button>
-
-                  <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={newRoomLength}
-                      onChange={(e) => setNewRoomLength(e.target.value)}
-                      placeholder="0"
-                      style={{
-                        width: '100%',
-                        height: 34,
-                        background: 'rgba(15, 23, 42, 0.95)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: 'var(--radius-sm)',
-                        textAlign: 'center',
-                        color: '#ffffff',
-                        fontWeight: 700,
-                        fontSize: '0.92rem',
-                        padding: '0 1.2rem 0 0.4rem',
-                      }}
-                    />
-                    <span
-                      style={{
-                        position: 'absolute',
-                        right: '0.35rem',
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        fontSize: '0.68rem',
-                        color: 'var(--text-muted)',
-                        pointerEvents: 'none',
-                      }}
-                    >
-                      ft
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setNewRoomLength((prev) => stepDimension(prev, 0.5))}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--primary)',
-                      border: '1px solid var(--primary)',
-                      color: '#042f2e',
-                      fontWeight: 800,
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      cursor: 'pointer',
-                      flexShrink: 0,
-                    }}
-                    title="Increase length by 0.5 ft"
-                  >
-                    <Plus size={14} />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Surface or Work Type Selection (strictly Floor Tiles, Wall Tiles, Custom) */}
+            {/* Surface or Work Type Selection (Floor, Walls, Custom) */}
             <div className="form-group" style={{ marginBottom: '0.85rem' }}>
               <label className="form-label" style={{ fontSize: '0.78rem', marginBottom: '0.4rem' }}>
                 Surface or Work Type
               </label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
                 {[
-                  { key: 'FLOOR_TILES', label: 'Floor Tiles' },
-                  { key: 'WALL_TILES', label: 'Wall Tiles' },
+                  { key: 'FLOOR_TILES', label: 'Floor' },
+                  { key: 'WALL_TILES', label: 'Walls' },
                   { key: 'CUSTOM', label: 'Custom' },
                 ].map((st) => {
                   const isSelected = newRoomSurface === st.key;

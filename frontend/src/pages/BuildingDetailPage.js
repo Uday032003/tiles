@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { buildingService } from '../services/buildingService.js';
 import { useUI } from '../context/UIContext.js';
+import { formatArea } from '../utils/formatters.js';
 import LoadingSkeleton from '../components/common/LoadingSkeleton.js';
 import ErrorState from '../components/common/ErrorState.js';
 import ConfirmationDialog from '../components/common/ConfirmationDialog.js';
@@ -140,61 +141,90 @@ export default function BuildingDetailPage() {
         <div
           style={{
             display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: '0.5rem',
-            padding: '0.35rem 0.65rem',
+            flexDirection: 'column',
+            gap: '0.45rem',
+            padding: '0.45rem 0.65rem',
             background: 'var(--bg-surface)',
             borderRadius: 'var(--radius-sm)',
             border: '1px solid var(--border-color)',
-            flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0, flexWrap: 'wrap' }}>
-            <Link
-              to="/buildings"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.2rem',
-                fontSize: '0.74rem',
-                fontWeight: 600,
-                color: 'var(--text-secondary)',
-                padding: '0.15rem 0.4rem',
-                borderRadius: '4px',
-                background: 'var(--bg-muted)',
-              }}
-              title="Back to Buildings"
-            >
-              <ArrowLeft size={12} /> Back
-            </Link>
-            <span style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-              {building.name}
-            </span>
-            <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-              ({[building.customerName, building.customerPhone, building.location].filter(Boolean).join(' • ')})
-            </span>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: '0.5rem',
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', minWidth: 0, flexWrap: 'wrap' }}>
+              <Link
+                to="/buildings"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '0.2rem',
+                  fontSize: '0.74rem',
+                  fontWeight: 600,
+                  color: 'var(--text-secondary)',
+                  padding: '0.15rem 0.4rem',
+                  borderRadius: '4px',
+                  background: 'var(--bg-muted)',
+                }}
+                title="Back to Buildings"
+              >
+                <ArrowLeft size={12} /> Back
+              </Link>
+              <span style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                {building.name}
+              </span>
+              <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                ({[building.customerName, building.customerPhone, building.location].filter(Boolean).join(' • ')})
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ minHeight: 24, padding: '0.12rem 0.45rem', fontSize: '0.72rem' }}
+                onClick={() => setEditOpen(true)}
+                title="Edit Building Details"
+              >
+                <Edit2 size={11} /> Edit
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                style={{ minHeight: 24, padding: '0.12rem 0.45rem', fontSize: '0.72rem' }}
+                onClick={() => setDeleteConfirmOpen(true)}
+                title="Delete Building"
+              >
+                <Trash2 size={11} /> Delete
+              </button>
+            </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', flexShrink: 0 }}>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              style={{ minHeight: 24, padding: '0.12rem 0.45rem', fontSize: '0.72rem' }}
-              onClick={() => setEditOpen(true)}
-              title="Edit Building Details"
-            >
-              <Edit2 size={11} /> Edit
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              style={{ minHeight: 24, padding: '0.12rem 0.45rem', fontSize: '0.72rem' }}
-              onClick={() => setDeleteConfirmOpen(true)}
-              title="Delete Building"
-            >
-              <Trash2 size={11} /> Delete
-            </button>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem' }}>
+            <div className="stat-mini" style={{ padding: '0.45rem 0.65rem' }}>
+              <div className="stat-mini-label">Floor Area</div>
+              <div className="stat-mini-value" style={{ fontSize: '0.86rem' }}>
+                {formatArea(building.floorTileArea)}
+              </div>
+            </div>
+            <div className="stat-mini" style={{ padding: '0.45rem 0.65rem' }}>
+              <div className="stat-mini-label">Wall Area</div>
+              <div className="stat-mini-value" style={{ fontSize: '0.86rem' }}>
+                {formatArea(building.wallTileArea)}
+              </div>
+            </div>
+            <div className="stat-mini" style={{ padding: '0.45rem 0.65rem' }}>
+              <div className="stat-mini-label">Total</div>
+              <div className="stat-mini-value" style={{ fontSize: '0.86rem', color: 'var(--primary)' }}>
+                {formatArea(building.totalMeasuredArea)}
+              </div>
+            </div>
           </div>
         </div>
       )}
