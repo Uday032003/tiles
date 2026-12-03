@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { formatArea, getOutputUnitLabel } from './formatters.js';
+import { getOutputUnitLabel } from './formatters.js';
 
 const STANDARD_ROOM_DEFAULTS = {
   hall: { length: 10, width: 10 },
@@ -113,12 +113,76 @@ function resolveFloorMeasurementsForExport(floor) {
     });
 }
 
+function computeFloorAreaBreakdown(floorMeasurements = []) {
+  let floorArea = 0;
+  let wallArea = 0;
+  let otherArea = 0;
+
+  for (const m of floorMeasurements) {
+    if (m.outputUnit && m.outputUnit !== 'SQ_FT') continue;
+    const area = Number(m.netArea || 0);
+    if (!Number.isFinite(area)) continue;
+    if (m.surfaceRole === 'WALL' || m.workTypeCode === 'WALL_TILES') {
+      wallArea += area;
+    } else if (m.surfaceRole === 'FLOOR' || m.workTypeCode === 'FLOOR_TILES' || (!m.surfaceRole && !m.workTypeCode)) {
+      floorArea += area;
+    } else {
+      otherArea += area;
+    }
+  }
+
+  return {
+    floorArea,
+    wallArea,
+    otherArea,
+    subtotalArea: floorArea + wallArea + otherArea,
+  };
+}
+
+function computeBuildingAreaSummary({ building, floors = [], totalArea = 0, staircase = null }) {
+  let floorArea = 0;
+  let wallArea = 0;
+  let otherArea = 0;
+
+  const perFloor = floors.map((floor) => {
+    const measurements = resolveFloorMeasurementsForExport(floor);
+    const breakdown = computeFloorAreaBreakdown(measurements);
+    floorArea += breakdown.floorArea;
+    wallArea += breakdown.wallArea;
+    otherArea += breakdown.otherArea;
+    return { floor, measurements, breakdown };
+  });
+
+  const stairSteps = staircase ? Number(staircase.treadCount ?? staircase.stepCount ?? staircase.tread_count ?? 0) : 0;
+  const stairArea = stairSteps > 0 ? Number(staircase.totalAreaSqft || stairSteps * 5.25) : 0;
+
+  if (perFloor.length === 0 && building) {
+    floorArea = Number(building.floorTileArea || 0);
+    wallArea = Number(building.wallTileArea || 0);
+  }
+
+  const computedTotal = floorArea + wallArea + otherArea + stairArea;
+  const resolvedTotal = computedTotal > 0 ? computedTotal : Number(totalArea || building?.totalMeasuredArea || 0);
+
+  return {
+    perFloor,
+    floorArea,
+    wallArea,
+    otherArea,
+    stairSteps,
+    stairArea,
+    totalArea: resolvedTotal,
+  };
+}
+
 export function generateMeasurementPdf({ building, floors = [], totalArea = 0, staircase = null }) {
   const doc = new jsPDF({
     orientation: 'portrait',
     unit: 'pt',
     format: 'a4',
   });
+
+  const summary = computeBuildingAreaSummary({ building, floors, totalArea, staircase });
 
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
@@ -156,44 +220,68 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
   doc.setFillColor(248, 250, 252); // slate-50
   doc.setDrawColor(226, 232, 240); // slate-200
   doc.setLineWidth(1);
-  doc.roundedRect(margin, y, contentWidth, 72, 4, 4, 'FD');
+  doc.roundedRect(margin, y, contentWidth, 56, 4, 4, 'FD');
 
-  // Left building details
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
-  doc.text(building?.name || 'Building Measurement', margin + 14, y + 22);
+  doc.text(building?.name || 'Building Measurement', margin + 14, y + 20);
+
+  if (building?.buildingCode) {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(building.buildingCode, pageWidth - margin - 14, y + 20, { align: 'right' });
+  }
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(71, 85, 105);
 
-  const codeText = building?.buildingCode ? `Code: ${building.buildingCode}` : '';
   const customerText = building?.customerName ? `Customer: ${building.customerName}` : '';
   const phoneText = building?.customerPhone ? `Phone: ${building.customerPhone}` : '';
   const locText = building?.location ? `Location: ${building.location}` : '';
+  doc.text([customerText, phoneText, locText].filter(Boolean).join('  |  '), margin + 14, y + 40);
 
-  doc.text([customerText, phoneText].filter(Boolean).join('  |  '), margin + 14, y + 40);
-  doc.text([codeText, locText].filter(Boolean).join('  |  '), margin + 14, y + 56);
+  // 3-Column Area Summary Pills: Floor Area | Wall Area | Total Area
+  y += 64;
+  const gap = 10;
+  const statW = (contentWidth - gap * 2) / 3;
+  const statH = 44;
 
-  // Right Total Area Pill
-  const pillW = 145;
-  const pillH = 48;
-  const pillX = pageWidth - margin - pillW - 12;
-  const pillY = y + 12;
+  const statCards = [
+    { label: 'FLOOR AREA', value: `${summary.floorArea.toFixed(2)} sq ft`, primary: false },
+    { label: 'WALL AREA', value: `${summary.wallArea.toFixed(2)} sq ft`, primary: false },
+    { label: 'TOTAL AREA', value: `${summary.totalArea.toFixed(2)} sq ft`, primary: true },
+  ];
 
-  doc.setFillColor(20, 184, 166);
-  doc.roundedRect(pillX, pillY, pillW, pillH, 4, 4, 'F');
+  statCards.forEach((card, idx) => {
+    const cx = margin + idx * (statW + gap);
+    if (card.primary) {
+      doc.setFillColor(20, 184, 166);
+      doc.roundedRect(cx, y, statW, statH, 4, 4, 'F');
+      doc.setTextColor(255, 255, 255);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.text(card.label, cx + statW / 2, y + 15, { align: 'center' });
+      doc.setFontSize(12);
+      doc.text(card.value, cx + statW / 2, y + 33, { align: 'center' });
+    } else {
+      doc.setFillColor(241, 245, 249);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.8);
+      doc.roundedRect(cx, y, statW, statH, 4, 4, 'FD');
+      doc.setTextColor(71, 85, 105);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(7.5);
+      doc.text(card.label, cx + statW / 2, y + 15, { align: 'center' });
+      doc.setTextColor(15, 23, 42);
+      doc.setFontSize(12);
+      doc.text(card.value, cx + statW / 2, y + 33, { align: 'center' });
+    }
+  });
 
-  doc.setTextColor(255, 255, 255);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8);
-  doc.text('TOTAL MEASURED AREA', pillX + pillW / 2, pillY + 16, { align: 'center' });
-
-  doc.setFontSize(13);
-  doc.text(`${Number(totalArea || 0).toFixed(2)} sq ft`, pillX + pillW / 2, pillY + 36, { align: 'center' });
-
-  y += 88;
+  y += statH + 16;
 
   // Render Floors
   if (!floors || floors.length === 0) {
@@ -204,7 +292,7 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
     return doc;
   }
 
-  floors.forEach((floor, fIdx) => {
+  summary.perFloor.forEach(({ floor, measurements: floorMeasurements, breakdown }, fIdx) => {
     // Check if new page is needed for floor header
     if (y > pageHeight - 90) {
       doc.addPage();
@@ -220,14 +308,16 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
     doc.setFontSize(10.5);
     doc.text(`${floor.name || `Floor ${fIdx + 1}`}`, margin + 10, y + 16);
 
-    const floorTotal = Number(floor.totalMeasuredArea || 0).toFixed(2);
+    const floorSubParts = [
+      `Floor: ${breakdown.floorArea.toFixed(2)}`,
+      `Wall: ${breakdown.wallArea.toFixed(2)}`,
+      `Total: ${breakdown.subtotalArea.toFixed(2)} sq ft`,
+    ];
+    doc.setFontSize(8.5);
     doc.setTextColor(20, 184, 166);
-    doc.text(`Subtotal: ${floorTotal} sq ft`, pageWidth - margin - 10, y + 16, { align: 'right' });
+    doc.text(floorSubParts.join('  |  '), pageWidth - margin - 10, y + 15.5, { align: 'right' });
 
     y += 28;
-
-    // Collect measurements for this floor, resolving dimensions cleanly
-    const floorMeasurements = resolveFloorMeasurementsForExport(floor);
 
     if (floorMeasurements.length === 0) {
       doc.setTextColor(148, 163, 184);
@@ -288,8 +378,7 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
   });
 
   // Building Staircase Section (One same staircase for all floors)
-  const stairSteps = staircase ? Number(staircase.treadCount ?? staircase.stepCount ?? staircase.tread_count ?? 0) : 0;
-  if (stairSteps > 0) {
+  if (summary.stairSteps > 0) {
     if (y > pageHeight - 90) {
       doc.addPage();
       y = 40;
@@ -303,9 +392,8 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
     doc.setFontSize(10.5);
     doc.text('STAIRCASE (All Floors)', margin + 10, y + 16);
 
-    const stairArea = Number(staircase.totalAreaSqft || stairSteps * 5.25).toFixed(2);
     doc.setTextColor(20, 184, 166);
-    doc.text(`${stairSteps} Steps`, pageWidth - margin - 10, y + 16, { align: 'right' });
+    doc.text(`${summary.stairSteps} Steps`, pageWidth - margin - 10, y + 16, { align: 'right' });
 
     y += 28;
 
@@ -325,18 +413,50 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(15, 23, 42);
-    doc.text(staircase.name || 'Main Staircase', margin + 10, y + 10);
+    doc.text(staircase?.name || 'Main Staircase', margin + 10, y + 10);
 
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(100, 116, 139);
-    doc.text(`${stairSteps} steps`, margin + 260, y + 10);
+    doc.text(`${summary.stairSteps} steps`, margin + 260, y + 10);
 
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(15, 23, 42);
-    doc.text(`${stairArea} sq ft`, pageWidth - margin - 10, y + 10, { align: 'right' });
+    doc.text(`${summary.stairArea.toFixed(2)} sq ft`, pageWidth - margin - 10, y + 10, { align: 'right' });
 
     y += 26;
   }
+
+  // Final Grand Summary Box at bottom
+  if (y > pageHeight - 95) {
+    doc.addPage();
+    y = 40;
+  }
+
+  doc.setFillColor(248, 250, 252);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(1);
+  doc.roundedRect(margin, y, contentWidth, 56, 4, 4, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(71, 85, 105);
+  doc.text('GRAND SUMMARY', margin + 12, y + 18);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.setTextColor(15, 23, 42);
+  const bottomBreakdown = [
+    `Floor Area: ${summary.floorArea.toFixed(2)} sq ft`,
+    `Wall Area: ${summary.wallArea.toFixed(2)} sq ft`,
+    ...(summary.otherArea > 0 ? [`Other: ${summary.otherArea.toFixed(2)} sq ft`] : []),
+    ...(summary.stairArea > 0 ? [`Staircase: ${summary.stairArea.toFixed(2)} sq ft`] : []),
+  ];
+  doc.text(bottomBreakdown.join('   |   '), margin + 12, y + 38);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(13, 148, 136);
+  doc.text(`Total: ${summary.totalArea.toFixed(2)} sq ft`, pageWidth - margin - 12, y + 38, { align: 'right' });
 
   // Footer on each page
   const totalPages = doc.getNumberOfPages();
@@ -357,6 +477,8 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
 }
 
 export async function shareMeasurementsOnWhatsApp({ building, floors = [], totalArea = 0, staircase = null, showToast }) {
+  const summary = computeBuildingAreaSummary({ building, floors, totalArea, staircase });
+
   // 1. Build formatted text summary
   let text = `*DM TILES - MEASUREMENT SUMMARY*\n`;
   text += `Building: *${building?.name || 'Building'}*`;
@@ -368,9 +490,8 @@ export async function shareMeasurementsOnWhatsApp({ building, floors = [], total
   if (building?.location) text += `Location: ${building.location}\n`;
   text += `---------------------------------\n`;
 
-  floors.forEach((floor) => {
+  summary.perFloor.forEach(({ floor, measurements, breakdown }) => {
     text += `\n*${(floor.name || 'Floor').toUpperCase()}*\n`;
-    const measurements = resolveFloorMeasurementsForExport(floor);
 
     if (measurements.length === 0) {
       text += `  (No measurements yet)\n`;
@@ -382,19 +503,18 @@ export async function shareMeasurementsOnWhatsApp({ building, floors = [], total
         text += `• ${label}: ${dims} = *${areaStr}*\n`;
       });
     }
-    const floorSubtotal = Number(floor.totalMeasuredArea || 0).toFixed(2);
-    text += `Subtotal: *${floorSubtotal} sq ft*\n`;
+    text += `Floor: *${breakdown.floorArea.toFixed(2)} sq ft* | Wall: *${breakdown.wallArea.toFixed(2)} sq ft* | Subtotal: *${breakdown.subtotalArea.toFixed(2)} sq ft*\n`;
   });
 
-  const stairSteps = staircase ? Number(staircase.treadCount ?? staircase.stepCount ?? staircase.tread_count ?? 0) : 0;
-  if (stairSteps > 0) {
-    const stairArea = Number(staircase.totalAreaSqft || stairSteps * 5.25).toFixed(2);
+  if (summary.stairSteps > 0) {
     text += `\n*STAIRCASE (All Floors)*\n`;
-    text += `• ${staircase.name || 'Main Staircase'}: ${stairSteps} steps = *${stairArea} sq ft*\n`;
+    text += `• ${staircase?.name || 'Main Staircase'}: ${summary.stairSteps} steps = *${summary.stairArea.toFixed(2)} sq ft*\n`;
   }
 
   text += `---------------------------------\n`;
-  text += `*TOTAL MEASURED: ${Number(totalArea || 0).toFixed(2)} SQ FT*\n`;
+  text += `Floor Area: *${summary.floorArea.toFixed(2)} SQ FT*\n`;
+  text += `Wall Area: *${summary.wallArea.toFixed(2)} SQ FT*\n`;
+  text += `*TOTAL MEASURED: ${summary.totalArea.toFixed(2)} SQ FT*\n`;
 
   // 2. Generate PDF document
   const doc = generateMeasurementPdf({ building, floors, totalArea, staircase });
