@@ -19,8 +19,35 @@ const STANDARD_ROOM_DEFAULTS = {
   terrace: { length: 15, width: 20 },
 };
 
+function getSurfaceLabelForExport(m, roomName = '') {
+  if (
+    m.surfaceRole === 'WALL' ||
+    m.workTypeCode === 'WALL_TILES' ||
+    m.workTypeName?.toLowerCase() === 'wall tiles'
+  ) {
+    return 'Walls';
+  }
+  if (
+    m.surfaceRole === 'FLOOR' ||
+    m.workTypeCode === 'FLOOR_TILES' ||
+    m.workTypeName?.toLowerCase() === 'floor tiles'
+  ) {
+    return 'Floor';
+  }
+  if (m.name && roomName) {
+    const escaped = roomName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const stripped = m.name
+      .replace(new RegExp(`^${escaped}\\s*`, 'i'), '')
+      .replace(/\s*#\d+$/, '')
+      .trim();
+    if (stripped) return stripped;
+  }
+  return (m.workTypeName || m.surfaceRole || 'Floor').replace(/\s*#\d+$/, '').trim();
+}
+
 export function formatMeasurementDimensionsForExport(m) {
   if (!m) return '-';
+  if (m.combinedDimensions) return m.combinedDimensions;
   if (m.isStaircase || m.staircase || m.surfaceRole === 'STAIRCASE' || m.workTypeCode === 'GRANITE_STAIRCASE') {
     const s = m.staircase || m;
     const steps = s.treadCount ?? s.tread_count ?? s.stepCount ?? s.stepsCount ?? m.lengthRaw ?? 0;
@@ -29,12 +56,12 @@ export function formatMeasurementDimensionsForExport(m) {
   if (m.segments && m.segments.length > 0) {
     return m.segments
       .map((seg) => {
-        const l = seg.lengthRaw ?? (seg.lengthFt != null ? seg.lengthFt : '') ?? seg.length ?? '';
         const w = seg.widthRaw ?? (seg.widthFt != null ? seg.widthFt : '') ?? seg.width ?? '';
-        return l && w ? `${l} x ${w} ft` : l || w || '';
+        const l = seg.lengthRaw ?? (seg.lengthFt != null ? seg.lengthFt : '') ?? seg.length ?? '';
+        return w && l ? `${w} x ${l} ft` : l || w || '';
       })
       .filter(Boolean)
-      .join(', ');
+      .join(' + ');
   }
 
   const isDirectArea =
@@ -42,19 +69,19 @@ export function formatMeasurementDimensionsForExport(m) {
     (!m.lengthRaw && !m.widthRaw && !m.lengthFt && !m.widthFt && !m.length && !m.width && Number(m.directArea || 0) > 0);
   if (isDirectArea) {
     const areaVal = Number(m.directArea || m.netArea || 0);
-    return areaVal > 0 ? `Area: ${areaVal} sq ft` : '-';
+    return areaVal > 0 ? `${Math.round(areaVal * 100) / 100} sq ft` : '-';
   }
 
-  const rawLen = m.lengthRaw ?? (m.lengthFt !== null && m.lengthFt !== undefined ? m.lengthFt : '') ?? m.length ?? '';
   const rawWid = m.widthRaw ?? (m.widthFt !== null && m.widthFt !== undefined ? m.widthFt : '') ?? m.width ?? '';
+  const rawLen = m.lengthRaw ?? (m.lengthFt !== null && m.lengthFt !== undefined ? m.lengthFt : '') ?? m.length ?? '';
   const qty = Number(m.quantity || 1);
   const qtyStr = qty > 1 ? ` (qty ${qty})` : '';
 
-  const lenStr = String(rawLen).trim();
   const widStr = String(rawWid).trim();
+  const lenStr = String(rawLen).trim();
 
-  if (lenStr && widStr) {
-    return `${lenStr} x ${widStr} ft${qtyStr}`;
+  if (widStr && lenStr) {
+    return `${widStr} x ${lenStr} ft${qtyStr}`;
   }
   if (lenStr) {
     return `${lenStr} ft${qtyStr}`;
@@ -66,7 +93,7 @@ export function formatMeasurementDimensionsForExport(m) {
 }
 
 function resolveFloorMeasurementsForExport(floor) {
-  return (floor.rooms || [])
+  const flatItems = (floor.rooms || [])
     .filter((r) => !r.name?.toLowerCase().includes('stair'))
     .flatMap((r) => {
       const rMeas = (r.measurements || []).filter(
@@ -78,15 +105,18 @@ function resolveFloorMeasurementsForExport(floor) {
           const isDirect =
             m.inputMethod === 'DIRECT_AREA' ||
             (!m.lengthRaw && !m.widthRaw && !m.lengthFt && !m.widthFt && Number(m.directArea || 0) > 0);
+          const surfaceLabel = getSurfaceLabelForExport(m, r.name);
           if (isDirect) {
-            return { ...m, roomName: r.name };
+            return { ...m, roomId: r.id, roomName: r.name, surfaceLabel };
           }
           const def = STANDARD_ROOM_DEFAULTS[r.name?.toLowerCase()?.trim()];
           const resolvedLen = m.lengthRaw || (m.lengthFt != null ? m.lengthFt : '') || m.length || def?.length || '';
           const resolvedWid = m.widthRaw || (m.widthFt != null ? m.widthFt : '') || m.width || def?.width || '';
           return {
             ...m,
+            roomId: r.id,
             roomName: r.name,
+            surfaceLabel,
             lengthRaw: resolvedLen,
             widthRaw: resolvedWid,
           };
@@ -101,8 +131,10 @@ function resolveFloorMeasurementsForExport(floor) {
       return [
         {
           id: r.id,
+          roomId: r.id,
           roomName: r.name,
-          workTypeName: 'Floor Tiles',
+          surfaceLabel: 'Floor',
+          workTypeName: 'Floor',
           surfaceRole: 'FLOOR',
           outputUnit: 'SQ_FT',
           lengthRaw: l ? String(l) : '',
@@ -111,6 +143,30 @@ function resolveFloorMeasurementsForExport(floor) {
         },
       ];
     });
+
+  // Group multiple rows of the same room + surface so Dimensions shows "dim1 + dim2 + ..."
+  const groupedMap = new Map();
+  for (const item of flatItems) {
+    const groupKey = `${item.roomId || item.roomName}::${item.surfaceLabel}::${item.outputUnit || 'SQ_FT'}`;
+    if (!groupedMap.has(groupKey)) {
+      groupedMap.set(groupKey, {
+        ...item,
+        dimTokens: [],
+        netArea: 0,
+      });
+    }
+    const group = groupedMap.get(groupKey);
+    const token = formatMeasurementDimensionsForExport(item);
+    if (token && token !== '-') {
+      group.dimTokens.push(token);
+    }
+    group.netArea += Number(item.netArea || 0);
+  }
+
+  return Array.from(groupedMap.values()).map((g) => ({
+    ...g,
+    combinedDimensions: g.dimTokens.length > 0 ? g.dimTokens.join(' + ') : '-',
+  }));
 }
 
 function computeFloorAreaBreakdown(floorMeasurements = []) {
@@ -122,9 +178,14 @@ function computeFloorAreaBreakdown(floorMeasurements = []) {
     if (m.outputUnit && m.outputUnit !== 'SQ_FT') continue;
     const area = Number(m.netArea || 0);
     if (!Number.isFinite(area)) continue;
-    if (m.surfaceRole === 'WALL' || m.workTypeCode === 'WALL_TILES') {
+    if (m.surfaceRole === 'WALL' || m.workTypeCode === 'WALL_TILES' || m.surfaceLabel === 'Walls') {
       wallArea += area;
-    } else if (m.surfaceRole === 'FLOOR' || m.workTypeCode === 'FLOOR_TILES' || (!m.surfaceRole && !m.workTypeCode)) {
+    } else if (
+      m.surfaceRole === 'FLOOR' ||
+      m.workTypeCode === 'FLOOR_TILES' ||
+      m.surfaceLabel === 'Floor' ||
+      (!m.surfaceRole && !m.workTypeCode)
+    ) {
       floorArea += area;
     } else {
       otherArea += area;
@@ -326,6 +387,11 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
       doc.text(`No measurements recorded for ${floor.name}.`, margin + 10, y + 12);
       y += 22;
     } else {
+      const descX = margin + 10;
+      const dimsX = margin + 205;
+      const maxDescWidth = 185;
+      const maxDimsWidth = 225;
+
       // Table Header Row
       doc.setFillColor(241, 245, 249); // slate-100
       doc.rect(margin, y, contentWidth, 18, 'F');
@@ -333,39 +399,44 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(8.5);
       doc.setTextColor(71, 85, 105);
-      doc.text('Room & Work Description', margin + 10, y + 12);
-      doc.text('Dimensions (L x W)', margin + 260, y + 12);
+      doc.text('Room & Surface', descX, y + 12);
+      doc.text('Dimensions', dimsX, y + 12);
       doc.text('Area', pageWidth - margin - 10, y + 12, { align: 'right' });
 
       y += 20;
 
       floorMeasurements.forEach((m) => {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(9);
+
+        const label = `${m.roomName} - ${m.surfaceLabel || getSurfaceLabelForExport(m, m.roomName)}`;
+        const dims = formatMeasurementDimensionsForExport(m);
+        const areaStr = `${Number(m.netArea || 0).toFixed(2)} ${getOutputUnitLabel(m.outputUnit)}`;
+
+        const labelLines = doc.splitTextToSize(label, maxDescWidth);
+        const dimLines = doc.splitTextToSize(dims, maxDimsWidth);
+        const lineCount = Math.max(labelLines.length, dimLines.length);
+        const rowHeight = Math.max(18, lineCount * 11 + 7);
+
         // Page break check
-        if (y > pageHeight - 45) {
+        if (y + rowHeight > pageHeight - 36) {
           doc.addPage();
           y = 40;
         }
 
         doc.setFont('helvetica', 'normal');
-        doc.setFontSize(9);
         doc.setTextColor(15, 23, 42);
-
-        const workLabel = m.workTypeName || m.surfaceRole || 'Tiles';
-        const label = `${m.roomName} - ${workLabel}`;
-        const dims = formatMeasurementDimensionsForExport(m);
-        const areaStr = `${Number(m.netArea || 0).toFixed(2)} ${getOutputUnitLabel(m.outputUnit)}`;
-
-        doc.text(label, margin + 10, y + 10);
+        doc.text(labelLines, descX, y + 10);
 
         doc.setFont('helvetica', 'normal');
         doc.setTextColor(100, 116, 139);
-        doc.text(dims, margin + 260, y + 10);
+        doc.text(dimLines, dimsX, y + 10);
 
         doc.setFont('helvetica', 'bold');
         doc.setTextColor(15, 23, 42);
         doc.text(areaStr, pageWidth - margin - 10, y + 10, { align: 'right' });
 
-        y += 18;
+        y += rowHeight;
         // Subtle divider
         doc.setDrawColor(241, 245, 249);
         doc.line(margin, y, pageWidth - margin, y);
@@ -405,7 +476,7 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
     doc.setFontSize(8.5);
     doc.setTextColor(71, 85, 105);
     doc.text('Item Description', margin + 10, y + 12);
-    doc.text('Step Count', margin + 260, y + 12);
+    doc.text('Step Count', margin + 205, y + 12);
     doc.text('Area', pageWidth - margin - 10, y + 12, { align: 'right' });
 
     y += 20;
@@ -417,7 +488,7 @@ export function generateMeasurementPdf({ building, floors = [], totalArea = 0, s
 
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(100, 116, 139);
-    doc.text(`${summary.stairSteps} steps`, margin + 260, y + 10);
+    doc.text(`${summary.stairSteps} steps`, margin + 205, y + 10);
 
     doc.setFont('helvetica', 'bold');
     doc.setTextColor(15, 23, 42);
@@ -497,7 +568,7 @@ export async function shareMeasurementsOnWhatsApp({ building, floors = [], total
       text += `  (No measurements yet)\n`;
     } else {
       measurements.forEach((m) => {
-        const label = `${m.roomName} ${m.workTypeName || m.surfaceRole || 'Floor'}`;
+        const label = `${m.roomName} - ${m.surfaceLabel || getSurfaceLabelForExport(m, m.roomName)}`;
         const dims = formatMeasurementDimensionsForExport(m);
         const areaStr = `${Number(m.netArea || 0).toFixed(2)} ${getOutputUnitLabel(m.outputUnit)}`;
         text += `• ${label}: ${dims} = *${areaStr}*\n`;

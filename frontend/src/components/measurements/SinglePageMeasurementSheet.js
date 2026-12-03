@@ -24,8 +24,8 @@ import Modal from '../common/Modal.js';
 import MeasurementFormModal from './MeasurementFormModal.js';
 import StaircaseFormModal from './StaircaseFormModal.js';
 import RoomDimensionRowsInput, {
-  calculateRowsTotalArea,
   createDimensionRow,
+  getRowsAreaBreakdown,
 } from './RoomDimensionRowsInput.js';
 import ConfirmationDialog from '../common/ConfirmationDialog.js';
 import LoadingSkeleton from '../common/LoadingSkeleton.js';
@@ -667,9 +667,8 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
     }
   };
 
-  const newRoomPreviewArea = useMemo(() => {
-    const area = calculateRowsTotalArea(newRoomRows);
-    return area > 0 ? area : null;
+  const newRoomPreview = useMemo(() => {
+    return getRowsAreaBreakdown(newRoomRows);
   }, [newRoomRows]);
 
   const handleCreateRoomWithDimensions = async (e) => {
@@ -813,8 +812,8 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
   }, [workTypes, editSurface]);
 
   // Live preview area for edit room modal
-  const editPreviewArea = useMemo(() => {
-    return calculateRowsTotalArea(editRows);
+  const editPreview = useMemo(() => {
+    return getRowsAreaBreakdown(editRows);
   }, [editRows]);
 
   // Handle Save Dimensions from the Room Modal
@@ -1194,7 +1193,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                   totalArea,
                 } = getRoomDisplayData(room);
 
-                const renderMeasRowLine = (m, label) => {
+                const renderMeasValueFragment = (m) => {
                   const isDirect =
                     m.inputMethod === 'DIRECT_AREA' ||
                     (!m.widthRaw &&
@@ -1207,7 +1206,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                   if (isDirect) {
                     return (
                       <>
-                        {label}: Area:{' '}
+                        Area:{' '}
                         <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>
                           {Math.round(Number(m.directArea || m.netArea || 0))} sq ft
                         </strong>
@@ -1216,7 +1215,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                   }
                   return (
                     <>
-                      {label}: Width:{' '}
+                      Width:{' '}
                       <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>
                         {formatDimensionDisplay(m.widthRaw || m.heightRaw || m.widthFt || m.heightFt)}
                       </strong>{' '}
@@ -1227,6 +1226,30 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                     </>
                   );
                 };
+
+                const renderSurfaceSummaryLine = (list, surfaceLabel) => {
+                  if (!list || list.length === 0) return null;
+                  const multi = list.length > 1;
+                  return (
+                    <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
+                      {surfaceLabel}:{' '}
+                      {list.map((m, idx) => (
+                        <span key={m.id || `${surfaceLabel}-${idx}`}>
+                          {idx > 0 && <strong style={{ color: 'var(--primary)' }}> + </strong>}
+                          {multi && <span style={{ color: '#cbd5e1', fontWeight: 600 }}>({idx + 1}) </span>}
+                          {renderMeasValueFragment(m)}
+                        </span>
+                      ))}
+                    </div>
+                  );
+                };
+
+                const customGroupLabel =
+                  otherMeasList.length > 0
+                    ? (otherMeasList[0].name
+                        ? otherMeasList[0].name.replace(room.name || '', '').replace(/\s*#\d+$/, '').trim()
+                        : '') || 'Custom'
+                    : 'Custom';
 
                 return (
                   <div
@@ -1255,11 +1278,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                     </div>
 
                     {floorMeasList.length > 0 ? (
-                      floorMeasList.map((m, idx) => (
-                        <div key={m.id || `fl-${idx}`} style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                          {renderMeasRowLine(m, floorMeasList.length > 1 ? `Floor (${idx + 1})` : 'Floor')}
-                        </div>
-                      ))
+                      renderSurfaceSummaryLine(floorMeasList, 'Floor')
                     ) : hasFloor ? (
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
                         Floor: Width: <strong style={{ color: '#f1f5f9', fontWeight: 700 }}>{floorWidthFormatted || widthFormatted}</strong> • Length:{' '}
@@ -1267,21 +1286,9 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                       </div>
                     ) : null}
 
-                    {wallMeasList.map((m, idx) => (
-                      <div key={m.id || `wl-${idx}`} style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                        {renderMeasRowLine(m, wallMeasList.length > 1 ? `Wall (${idx + 1})` : 'Wall')}
-                      </div>
-                    ))}
+                    {renderSurfaceSummaryLine(wallMeasList, 'Walls')}
 
-                    {otherMeasList.map((m, idx) => {
-                      const customLabel =
-                        (m.name ? m.name.replace(room.name || '', '').replace(/\s*#\d+$/, '').trim() : '') || 'Custom';
-                      return (
-                        <div key={m.id || `ot-${idx}`} style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
-                          {renderMeasRowLine(m, otherMeasList.length > 1 ? `${customLabel} (${idx + 1})` : customLabel)}
-                        </div>
-                      );
-                    })}
+                    {renderSurfaceSummaryLine(otherMeasList, customGroupLabel)}
 
                     {floorMeasList.length === 0 && !hasFloor && wallMeasList.length === 0 && otherMeasList.length === 0 && (
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8' }}>
@@ -1383,7 +1390,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
             )}
 
             {/* Live Calculated Area Preview Banner */}
-            {editPreviewArea > 0 && (
+            {editPreview.total > 0 && (
               <div
                 style={{
                   background: 'rgba(20, 184, 166, 0.12)',
@@ -1394,11 +1401,13 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
                 }}
               >
-                <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Calculated Area:</span>
+                <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Total Area:</span>
                 <span style={{ fontSize: '0.94rem', fontWeight: 700, color: 'var(--primary)', fontFamily: 'monospace' }}>
-                  {editPreviewArea} sq ft
+                  {editPreview.displayText}
                 </span>
               </div>
             )}
@@ -1638,7 +1647,7 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
             )}
 
             {/* Live Calculated Area Preview Banner */}
-            {newRoomPreviewArea && newRoomPreviewArea > 0 && (
+            {newRoomPreview.total > 0 && (
               <div
                 style={{
                   background: 'rgba(20, 184, 166, 0.12)',
@@ -1649,11 +1658,13 @@ export default function SinglePageMeasurementSheet({ buildingId, building, workT
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
+                  gap: '0.5rem',
+                  flexWrap: 'wrap',
                 }}
               >
-                <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Calculated Area:</span>
+                <span style={{ fontSize: '0.78rem', color: '#94a3b8' }}>Total Area:</span>
                 <span style={{ fontSize: '0.94rem', fontWeight: 700, color: 'var(--primary)', fontFamily: 'monospace' }}>
-                  {newRoomPreviewArea} sq ft
+                  {newRoomPreview.displayText}
                 </span>
               </div>
             )}

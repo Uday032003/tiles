@@ -46,6 +46,22 @@ export function calculateRowsTotalArea(rows = []) {
   return Math.round(sum);
 }
 
+export function getRowsAreaBreakdown(rows = []) {
+  const rowAreas = rows
+    .map((r) => calculateRowArea(r))
+    .filter((a) => a > 0)
+    .map((a) => Math.round(a * 100) / 100);
+  const total = Math.round(rowAreas.reduce((acc, a) => acc + a, 0));
+  return {
+    rowAreas,
+    total,
+    displayText:
+      rowAreas.length > 1
+        ? `${rowAreas.join(' + ')} = ${total} sq ft`
+        : `${total} sq ft`,
+  };
+}
+
 const SLIDE_STYLE = {
   flex: '0 0 100%',
   width: '100%',
